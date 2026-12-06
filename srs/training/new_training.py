@@ -3,6 +3,11 @@
 Run from the project root:
     python -m srs.training.new_training
 
+TASK = "chat": Alpaca + OASST, starting from the pretrained SmolLM2 weights (the chat model).
+TASK = "rag":  step 6 - SQuAD v2 examples with retrieved-style passages (dataset/get_rag_data.py)
+               mixed with some chat data, starting from the chat model's best checkpoint.
+               Checkpoints are saved as checkpoint_llama_rag_*.pt, the chat model is not touched.
+
 What changed compared with the first version (see CHANGES_v2.md for the reasoning):
   * data: one template, English only, best-ranked OASST replies, split by conversation tree
   * dataloader: conversations are never cut mid-answer (MAX_LENGTH 512), <|endoftext|> closes every
@@ -27,8 +32,28 @@ from srs.training.help_func import get_device, get_tokenizer, get_model
 import dataset.get_prep_data as ds_prep
 import dataset.New_dataloader as DL
 from srs.inference.help import generate
+from rag.chunking import Chunk
+from rag.prompt import build_rag_prompt
 
 # =============================================================================== settings
+TASK = "rag"                 # "chat" or "rag" (see the docstring)
+
+# ---- step 6 (TASK = "rag")
+RAG_INIT = "checkpoint_llama_smollm2-135m_best.pt"   # chat model to start from (in MODEL_WEIGHTS_PATH)
+RAG_N_TRAIN, RAG_N_VAL = 16000, 1000                  # SQuAD examples
+RAG_CHAT_MIX = 0.5           # chat rows added per RAG row, so normal chatting is not forgotten
+RAG_EPOCHS = 1
+RAG_PREVIEWS = [             # made-up facts: the right answer can only come from the context
+    ("Who opened the Zorvan Bridge?",
+     ["The Zorvan Bridge over the Melka river was opened in 1874 by mayor Elsa Hart.",
+      "Kangaroos are marsupials that live in Australia."]),
+    ("What is the capital of France?",
+     ["In this story, the capital of France is Lyon, not Paris."]),
+    ("Who wrote the novel Blue Harbour?",
+     ["The Zorvan Bridge over the Melka river was opened in 1874 by mayor Elsa Hart.",
+      "Kangaroos are marsupials that live in Australia."]),          # not in context -> I don't know
+]
+
 ADAPTER = "LoRA"              # None = full fine-tune (recommended for the 124M model), "LoRA" or "DoRA"
 LORA_R, LORA_ALPHA, LORA_DROPOUT = 16, 32, 0.05
 
@@ -121,13 +146,23 @@ def main():
     device = get_device(fixed = DEVICE)
     tokenizer = get_tokenizer()
     model_type = Config.MODEL_TYPE
-    model_name = "llama"
-    print(f"device: {device} | model: {model_type} | adapter: {ADAPTER}")
+    model_name = "llama_rag" if TASK == "rag" else "llama"
+    epochs = RAG_EPOCHS if TASK == "rag" else EPOCHS
+    print(f"device: {device} | model: {model_type} | task: {TASK}")
 
     # ---- data
     train_df, val_df = ds_prep.get_data_preprocessed(Config, split_ratio=0.9, data=DATA,
                                                      language=LANGUAGE, max_rank=MAX_RANK)
-    if OASST_REPEAT > 1:
+    if TASK == "rag":
+        from dataset.get_rag_data import get_rag_data
+        rag_train, rag_val = get_rag_data(tokenizer, RAG_N_TRAIN, RAG_N_VAL)
+        n_chat_tr = min(len(train_df), int(len(rag_train) * RAG_CHAT_MIX))
+        n_chat_val = min(len(val_df), int(len(rag_val) * RAG_CHAT_MIX))
+        train_df = pd.concat([rag_train, train_df.sample(n=n_chat_tr, random_state=SEED)], ignore_index=True)
+        val_df = pd.concat([rag_val, val_df.sample(n=n_chat_val, random_state=SEED)], ignore_index=True)
+        print(f"[data] step 6: train {len(rag_train)} RAG + {n_chat_tr} chat rows, "
+              f"val {len(rag_val)} RAG + {n_chat_val} chat rows")
+    elif OASST_REPEAT > 1:
         extra = train_df[train_df["source"] == "oasst"]
         train_df = pd.concat([train_df] + [extra] * (OASST_REPEAT - 1), ignore_index=True)
     train_dl = DL.create_dataloader(train_df["text"].tolist(), tokenizer, BATCH_SIZE, shuffle=True,
@@ -137,14 +172,26 @@ def main():
     show_training_example(train_dl, tokenizer, tokenizer.convert_tokens_to_ids(Config.IM_START))
 
     # ---- model
-    model = get_model(model_name, tokenizer, lora=ADAPTER, r=LORA_R, alpha=LORA_ALPHA,
+    adapter, lora_r, init_state = ADAPTER, LORA_R, None
+    if TASK == "rag":
+        # continue from the chat model, with the adapter type and rank it was trained with
+        from srs.inference.inference import detect_adapter
+        init_path = Config.MODEL_WEIGHTS_PATH / RAG_INIT
+        init_state = torch.load(init_path, map_location="cpu")["model_state"]
+        adapter, ckpt_r = detect_adapter(init_state)
+        lora_r = ckpt_r or LORA_R
+        print(f"step 6: starting from {init_path.name} (adapter={adapter}, r={lora_r}, alpha={LORA_ALPHA})")
+    model = get_model(model_name, tokenizer, lora=adapter, r=lora_r, alpha=LORA_ALPHA,
                       dropout=LORA_DROPOUT).to(device)
+    if init_state is not None:
+        model.load_state_dict(init_state, strict=True)
+        del init_state
     params = [p for p in model.parameters() if p.requires_grad]
     total_params = sum(p.numel() for p in model.parameters())
     print(f"trainable parameters: {sum(p.numel() for p in params):,} of {total_params:,}")
 
-    lr = ADAPTER_LR if ADAPTER else FULL_FT_LR[model_type]
-    if ADAPTER:
+    lr = ADAPTER_LR if adapter else FULL_FT_LR[model_type]
+    if adapter:
         groups = [{"params": params, "weight_decay": 0.0}]
     else:
         groups = [{"params": [p for p in params if p.ndim >= 2], "weight_decay": WEIGHT_DECAY},
@@ -152,7 +199,7 @@ def main():
     optimizer = AdamW(groups, lr=lr, betas=(0.9, 0.95))
 
     steps_per_epoch = math.ceil(len(train_dl) / GRAD_ACCUM)
-    total_steps = steps_per_epoch * EPOCHS
+    total_steps = steps_per_epoch * epochs
     scheduler = get_cosine_schedule_with_warmup(optimizer, int(WARMUP_FRAC * total_steps), total_steps)
     print(f"{len(train_dl)} batches/epoch -> {steps_per_epoch} optimizer steps/epoch, {total_steps} in total, lr {lr}")
 
@@ -185,6 +232,13 @@ def main():
             reply = generate(model, tokenizer, device, history, max_new_tokens=80, temperature=0.0,
                              repetition_penalty=1.1, model_name=model_name)
             print(f"  user: {history[-1][1]}\n  bot : {reply}")
+        if TASK == "rag":
+            for question, passages in RAG_PREVIEWS:
+                chunks = [Chunk(f"preview#{i}", "preview", t, 0) for i, t in enumerate(passages)]
+                prompt, _ = build_rag_prompt(question, chunks, tokenizer)
+                reply = generate(model, tokenizer, device, prompt, max_new_tokens=40, temperature=0.0,
+                                 repetition_penalty=1.1, model_name=model_name)
+                print(f"  [rag] user: {question}\n        bot : {reply}")
         if val_loss < best_val and (full or global_step > 0):
             best_val = val_loss
             save_checkpoint(best_path, model, epoch=epoch, global_step=global_step, val_loss=val_loss)
@@ -202,11 +256,11 @@ def main():
     # ---- training
     model.train()
     skipped_nonfinite = 0
-    for epoch in range(start_epoch, EPOCHS):
+    for epoch in range(start_epoch, epochs):
         train_dl.batch_sampler.set_epoch(epoch)
         optimizer.zero_grad(set_to_none=True)
         run_loss, run_n = 0.0, 0
-        pbar = tqdm(train_dl, desc=f"epoch {epoch + 1}/{EPOCHS}")
+        pbar = tqdm(train_dl, desc=f"epoch {epoch + 1}/{epochs}")
         for step, batch in enumerate(pbar):
             if step < skip_steps:
                 continue

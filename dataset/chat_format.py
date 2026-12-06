@@ -46,9 +46,11 @@ def build_prompt(history) -> str:
     if not history or history[-1][0] != "user":
         raise ValueError("history must be non-empty and end with a user message")
     parts = []
-    for role, text in history:
+    for i, (role, text) in enumerate(history):
+        if role == "system" and i != 0:
+            raise ValueError(f"a system message must come first (found one at position {i})")
         text = clean_text(text)
-        if role not in ("user", "assistant"):
+        if role not in ("system", "user", "assistant"):
             raise ValueError(f"unknown role: {role}")
         parts.append(format_message(role, text))
 
