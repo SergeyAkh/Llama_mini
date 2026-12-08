@@ -6,30 +6,34 @@ Run from the project root:
 
 With USE_RAG = True every question first retrieves Wikipedia passages (BM25 + dense, see rag/)
 and puts the best ones into a system message; the sources are printed under each answer.
-Commands: 'rag' switches retrieval on/off, 'clear' clears the history, 'exit' quits.
+Commands: 'pdf <path>' answers from a PDF instead (rag/pdf_loader.py), 'wiki' switches back,
+'rag' switches retrieval on/off, 'clear' clears the history, 'exit' quits.
+
+The answering itself is in srs/inference/thinker.py (class Thinker), shared with the chat
+window (srs/inference/gui.py); this file holds the settings, the model loading and the terminal loop.
 
 The adapter type (None / LoRA / DoRA) and its rank r are read from the checkpoint itself,
 so they always match what was trained. Only LORA_ALPHA has to match training by hand.
 """
 import torch
-
+from pathlib import Path
 from srs.LLM.config import Config
-from srs.training.help_func import get_device, get_tokenizer
-from srs.inference.help import generate
 from model.Llama_full_model import LlamaManager
-from rag.prompt import build_rag_prompt
 
 # ---- generation settings
 MAX_NEW_TOKENS = 200
-TEMPERATURE = 0.7          # 0 = greedy (repeatable answers)
+TEMPERATURE = 0.7          # normal chat (RAG off); 0 = greedy (repeatable answers)
+RAG_TEMPERATURE = 0.0      # answers from passages (RAG on): greedy, the same question gives the same answer
 TOP_K = 40
 TOP_P = 0.9
 REPETITION_PENALTY = 1.1
-
+WIKI = "wiki"
 # ---- must match LORA_ALPHA in srs/training/new_training.py (scaling = alpha / r)
 LORA_ALPHA = 32
 
-# checkpoints are tried in this order: the step-6 RAG model first, then the chat model
+# checkpoints are tried in this order: the RAG model first, then the chat model.
+# llama_rag (run 1) is used: run 2 (llama_rag_v2, varied passage lengths) was not better
+# on the 508 Wikipedia questions (reading 42.8% vs 45.2%, honest refusal 28.2% vs 32.5%)
 MODEL_NAMES = ("llama_rag", "llama")
 MODEL_TYPE = Config.MODEL_TYPE
 
@@ -95,75 +99,65 @@ def retrieval_query(question, history):
     return f"{previous[-1]} {question}" if previous else question
 
 
-def print_sources(used, scores):
-    for i, chunk in enumerate(used, start=1):
-        preview = chunk.text[:70].replace("\n", " ")
-        print(f"   [{i}] {chunk.chunk_id} ({scores[chunk.chunk_id]:.3f})  {preview}...")
+def print_sources(sources):
+    for i, source in enumerate(sources, start=1):
+        preview = source.text[:70].replace("\n", " ")
+        print(f"   [{i}] {source.chunk_id} ({source.score:.3f})  {preview}...")
+
+
+def parse_pdf_command(user_input) -> Path | None:
+    """'pdf <path>' -> Path, or None if this is not a pdf command.
+
+    Quotes and spaces in the path are fine (Finder's "Copy as Pathname"), '~' is expanded.
+    """
+    if not user_input.lower().startswith("pdf "):
+        return None
+    raw = user_input[4:].strip().strip("'\"")
+    return Path(raw).expanduser() if raw else None
 
 
 def main():
-    device = get_device()
-    tokenizer = get_tokenizer()
-    model = load_model(device, tokenizer)
+    from srs.inference.thinker import Thinker      # here, not at the top: thinker imports this module
+    from rag.pdf_loader import NoTextLayerError
 
-    retriever = None
-    rag_on = USE_RAG
-
-    def get_retriever():
-        nonlocal retriever
-        if retriever is None:                 # built once, the first time it is needed
-            from rag.pipeline import build_wiki_retriever
-            print(f"Building the {RETRIEVER} retriever over the Wikipedia passages...")
-            retriever = build_wiki_retriever(tokenizer, kind=RETRIEVER)
-        return retriever
-
-    if rag_on:
-        get_retriever()
-
-    print(f"Chat started (RAG {'on' if rag_on else 'off'}). "
-          "Type 'rag' to switch retrieval, 'clear' to clear history, 'exit' to quit.\n")
-    history = []
+    thinker = Thinker()
+    print(f"Chat started (RAG {'on' if thinker.rag_on else 'off'}, knowledge base: {thinker.kb_name}). "
+          "Commands: 'pdf <path>', 'wiki', 'rag', 'clear', 'exit'.\n")
 
     while True:
         user_input = input("You: ").strip()
         if not user_input:
             continue
-        if user_input.lower() == "exit":
+        command = user_input.lower()
+
+        if command == "exit":
             break
-        if user_input.lower() == "clear":
-            history.clear()
+        if command == "clear":
+            thinker.clear()
             print("Conversation history erased. Starting fresh!\n")
             continue
-        if user_input.lower() == "rag":
-            rag_on = not rag_on
-            if rag_on:
-                get_retriever()
-            print(f"RAG {'on' if rag_on else 'off'}\n")
+        if command == "rag":
+            thinker.set_rag(not thinker.rag_on)
+            print(f"RAG {'on' if thinker.rag_on else 'off'}\n")
+            continue
+        if command == WIKI:
+            thinker.use_wiki()
+            print("Knowledge base: wiki (RAG on, history cleared)\n")
+            continue
+        pdf_path = parse_pdf_command(user_input)
+        if pdf_path is not None:
+            try:
+                name = thinker.load_pdf(pdf_path)
+            except (FileNotFoundError, NoTextLayerError, ValueError) as e:
+                print(f"Could not load it: {e}\nStill answering from {thinker.kb_name}.\n")
+            else:
+                print(f"Knowledge base: {name} (RAG on, history cleared)\n")
             continue
 
-        if rag_on:
-            results = get_retriever().search(retrieval_query(user_input, history), k=TOP_K_CHUNKS)
-            scores = {chunk.chunk_id: score for chunk, score in results}
-            prompt, used = build_rag_prompt(user_input, [chunk for chunk, _ in results], tokenizer,
-                                            history=history[-RAG_HISTORY:] if RAG_HISTORY else [],
-                                            context_budget=CONTEXT_BUDGET)
-            answer = generate(model, tokenizer, device, prompt,
-                              max_new_tokens=RAG_MAX_NEW_TOKENS, temperature=TEMPERATURE,
-                              top_k=TOP_K, top_p=TOP_P, repetition_penalty=REPETITION_PENALTY)
-            print(f"Bot: {answer}")
-            print_sources(used, scores)
-            print()
-        else:
-            # the history is formatted with the same ChatML template as the training data
-            answer = generate(model, tokenizer, device, history + [("user", user_input)],
-                              max_new_tokens=MAX_NEW_TOKENS, temperature=TEMPERATURE,
-                              top_k=TOP_K, top_p=TOP_P, repetition_penalty=REPETITION_PENALTY)
-            print(f"Bot: {answer}\n")
-
-        # only the plain question and answer go into the history, never the passages:
-        # the context is retrieved again for every question
-        history.append(("user", user_input))
-        history.append(("assistant", answer))
+        reply = thinker.ask(user_input)
+        print(f"Bot: {reply.answer}")
+        print_sources(reply.sources)
+        print()
 
 
 if __name__ == "__main__":

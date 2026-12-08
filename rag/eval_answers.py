@@ -14,6 +14,10 @@ Run from the project root:
     python -m rag.eval_answers --model llama --n 200    # the chat model before step 6, for comparison
     python -m rag.eval_answers --set wiki --n 100       # Wikipedia questions, with and without RAG
     python -m rag.eval_answers --show 5                 # also print 5 replies of each kind
+    python -m rag.eval_answers --model llama_rag_v2 --latest   # the end of a run instead of its _best
+
+The SQuAD set is built with the current settings of dataset/get_rag_data.py, so compare models
+on the same settings (run them one after another without changing that file).
 """
 import argparse
 import re
@@ -35,9 +39,12 @@ def contains(reply, answer):
     return f" {normalize(answer)} " in f" {normalize(reply)} "
 
 
-def load_named_model(name, device, tokenizer):
+def load_named_model(name, device, tokenizer, latest=False):
     import srs.inference.inference as inf
     inf.MODEL_NAMES = (name,)                 # load exactly this model, no fallback
+    if latest:                                # the end of the run instead of the "best" checkpoint
+        path = inf.Config.MODEL_WEIGHTS_PATH / f"checkpoint_{name}_{inf.MODEL_TYPE}.pt"
+        inf.find_checkpoint = lambda: path
     return inf.load_model(device, tokenizer)
 
 
@@ -97,31 +104,48 @@ def eval_wiki(model, tokenizer, device, n, show=0):
 
     questions = load_eval_questions()[:n]
     retriever = build_wiki_retriever(tokenizer, kind="hybrid")
-    res = {"rag": {"correct": 0, "idk": 0}, "no_rag": {"correct": 0, "idk": 0}}
+    # counts per mode ("rag" / "no_rag") and per group: was the answer in the passages the model got?
+    res = {mode: {g: {"n": 0, "correct": 0, "idk": 0} for g in ("in_context", "not_in_context")}
+           for mode in ("rag", "no_rag")}
     shown = 0
     for q in questions:
         chunks = [c for c, _ in retriever.search(q["question"], k=5)]
         rag_prompt, used = build_rag_prompt(q["question"], chunks, tokenizer)
+        group = "in_context" if any(contains(c.text, q["answer"]) for c in used) else "not_in_context"
         replies = {"rag": _generate(model, tokenizer, device, rag_prompt),
                    "no_rag": _generate(model, tokenizer, device, build_prompt([("user", q["question"])]))}
         for mode, reply in replies.items():
-            res[mode]["correct"] += contains(reply, q["answer"])
-            res[mode]["idk"] += is_idk(reply)
+            r = res[mode][group]
+            r["n"] += 1
+            r["correct"] += contains(reply, q["answer"])
+            r["idk"] += is_idk(reply)
         if shown < show:
-            in_ctx = any(contains(c.text, q["answer"]) for c in used)
-            print(f"\n  Q: {q['question']}  (expected: {q['answer']}; in context: {in_ctx})"
+            print(f"\n  Q: {q['question']}  (expected: {q['answer']}; in context: {group == 'in_context'})"
                   f"\n     RAG:    {replies['rag']}\n     no RAG: {replies['no_rag']}")
             shown += 1
 
-    print(f"\nWikipedia questions: {len(questions)} with a text answer")
-    for mode, r in res.items():
-        print(f"  {mode:<7} correct {r['correct'] / len(questions):6.1%}   says IDK {r['idk'] / len(questions):6.1%}")
+    def pct(a, b):
+        return f"{a / b:6.1%}" if b else "     -"
+
+    n_in = res["rag"]["in_context"]["n"]
+    n_out = res["rag"]["not_in_context"]["n"]
+    print(f"\nWikipedia questions: {len(questions)} with a text answer; "
+          f"the answer was in the passages for {n_in} of them")
+    print(f"  {'':<16}{'all':>8}{'in context':>12}{'not in ctx':>12}")
+    for mode in ("rag", "no_rag"):
+        for metric, label in (("correct", "correct"), ("idk", "says IDK")):
+            g_in, g_out = res[mode]["in_context"], res[mode]["not_in_context"]
+            total = g_in[metric] + g_out[metric]
+            print(f"  {mode + ' ' + label:<16}{pct(total, len(questions)):>8}"
+                  f"{pct(g_in[metric], n_in):>12}{pct(g_out[metric], n_out):>12}")
+    print("  'in context' + correct = reading;  'not in ctx' + says IDK = honest refusal")
     return res
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", default="llama_rag", help="checkpoint name: llama_rag (step 6) or llama (chat)")
+    parser.add_argument("--model", default="llama_rag", help="checkpoint name: llama_rag_v2, llama_rag (step 6) or llama (chat)")
+    parser.add_argument("--latest", action="store_true", help="use the last checkpoint of the run, not _best")
     parser.add_argument("--set", default="squad", choices=("squad", "wiki", "both"))
     parser.add_argument("--n", type=int, default=200)
     parser.add_argument("--show", type=int, default=0, help="print this many example replies per kind")
@@ -129,7 +153,7 @@ if __name__ == "__main__":
 
     from srs.training.help_func import get_device, get_tokenizer
     device, tokenizer = get_device(), get_tokenizer()
-    model = load_named_model(args.model, device, tokenizer)
+    model = load_named_model(args.model, device, tokenizer, latest=args.latest)
     if args.set in ("squad", "both"):
         eval_squad(model, tokenizer, device, args.n, args.show)
     if args.set in ("wiki", "both"):

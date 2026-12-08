@@ -6,7 +6,7 @@ Run from the project root:
 TASK = "chat": Alpaca + OASST, starting from the pretrained SmolLM2 weights (the chat model).
 TASK = "rag":  step 6 - SQuAD v2 examples with retrieved-style passages (dataset/get_rag_data.py)
                mixed with some chat data, starting from the chat model's best checkpoint.
-               Checkpoints are saved as checkpoint_llama_rag_*.pt, the chat model is not touched.
+               Checkpoints are saved as checkpoint_<RAG_MODEL_NAME>_*.pt, the chat model is not touched.
 
 What changed compared with the first version (see CHANGES_v2.md for the reasoning):
   * data: one template, English only, best-ranked OASST replies, split by conversation tree
@@ -40,6 +40,8 @@ TASK = "rag"                 # "chat" or "rag" (see the docstring)
 
 # ---- step 6 (TASK = "rag")
 RAG_INIT = "checkpoint_llama_smollm2-135m_best.pt"   # chat model to start from (in MODEL_WEIGHTS_PATH)
+RAG_MODEL_NAME = "llama_rag_v2"   # new name per run: an existing name would RESUME that run instead
+                                  # (llama_rag = run 1, full chunks; llama_rag_v2 = varied passage lengths)
 RAG_N_TRAIN, RAG_N_VAL = 16000, 1000                  # SQuAD examples
 RAG_CHAT_MIX = 0.5           # chat rows added per RAG row, so normal chatting is not forgotten
 RAG_EPOCHS = 1
@@ -146,7 +148,7 @@ def main():
     device = get_device(fixed = DEVICE)
     tokenizer = get_tokenizer()
     model_type = Config.MODEL_TYPE
-    model_name = "llama_rag" if TASK == "rag" else "llama"
+    model_name = RAG_MODEL_NAME if TASK == "rag" else "llama"
     epochs = RAG_EPOCHS if TASK == "rag" else EPOCHS
     print(f"device: {device} | model: {model_type} | task: {TASK}")
 
@@ -225,6 +227,9 @@ def main():
 
     def run_eval(epoch, step_in_epoch, full=False):
         nonlocal best_val
+        # the best checkpoint must be chosen from comparable losses: in step 6 the validation set is
+        # small (about 750 batches), so every evaluation uses all of it
+        full = full or TASK == "rag"
         val_loss = evaluate(model, val_dl, device, None if full else EVAL_BATCHES)
         print(f"\n[eval] step {global_step} | val loss {val_loss:.4f} | val perplexity {math.exp(min(val_loss, 20)):.2f}"
               f"{' (full validation set)' if full else ''}")

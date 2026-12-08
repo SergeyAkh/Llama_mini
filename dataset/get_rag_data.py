@@ -13,7 +13,11 @@ so a training passage looks like a retrieved one. Three kinds of examples:
     idk_impossible  a SQuAD v2 question without an answer in its paragraph   -> "I don't know."
     idk_removed     an answerable question whose answer chunk was taken out  -> "I don't know."
 Distractors: one chunk from another paragraph of the same article (similar topic, like a
-retrieval near-miss) and/or one from a different article.
+retrieval near-miss) and/or chunks from different articles.
+Passage length: retrieved Wikipedia passages are often a single sentence, so every passage is
+shortened at random to 1-2 sentences (P_SHORT) or 3-4 sentences (P_MEDIUM), or kept as a full
+chunk; the answer passage always keeps the sentence with the answer. Short passages leave room
+for more distractors (up to MAX_DISTRACTORS), as many as fit into the 300-token budget.
 
 Train examples come from the SQuAD train split, validation examples from its validation split
 (different articles, so no leakage). Results are cached as CSV next to the chat data.
@@ -30,7 +34,7 @@ import pandas as pd
 
 from srs.LLM.config import Config
 from dataset.chat_format import clean_text, format_message, format_turn
-from rag.chunking import chunk_text
+from rag.chunking import Chunk, SENTENCE_SPLIT, chunk_text
 from rag.prompt import build_system_message
 
 HF_REPO = "rajpurkar/squad_v2"
@@ -41,7 +45,8 @@ N_TRAIN = 16000
 N_VAL = 1000
 P_IMPOSSIBLE = 0.15      # share of examples that are SQuAD v2 unanswerable questions
 P_REMOVED = 0.10         # share of examples whose answer chunk is removed
-MAX_DISTRACTORS = 2
+MAX_DISTRACTORS = 4      # as many as fit into the budget; full chunks leave room for 1-2
+P_SHORT, P_MEDIUM = 0.35, 0.25   # passage shortened to 1-2 / 3-4 sentences; the rest stay full chunks
 CONTEXT_BUDGET = 300     # same as srs/inference/inference.py
 MAX_TOKENS, OVERLAP = 128, 32   # same chunking as the Wikipedia index (rag/pipeline.py)
 SEED = 42
@@ -110,6 +115,29 @@ class _Passages:
         return picks[:n]
 
 
+def _shorten(chunk, rng, answer=None):
+    """A random window of 1-2 or 3-4 sentences of the chunk (or the full chunk).
+    With `answer`, the window always contains the sentence with the answer."""
+    r = rng.random()
+    if r < P_SHORT:
+        n_sent = rng.randint(1, 2)
+    elif r < P_SHORT + P_MEDIUM:
+        n_sent = rng.randint(3, 4)
+    else:
+        return chunk
+    sents = [x for x in SENTENCE_SPLIT.split(chunk.text) if x.strip()]
+    if len(sents) <= n_sent:
+        return chunk
+    if answer is None:
+        start = rng.randint(0, len(sents) - n_sent)
+    else:
+        hit = next((i for i, x in enumerate(sents) if answer in x), None)
+        if hit is None:                         # answer spans two sentences: keep the chunk
+            return chunk
+        start = rng.randint(max(0, hit - n_sent + 1), min(hit, len(sents) - n_sent))
+    return Chunk(chunk.chunk_id, chunk.source, " ".join(sents[start:start + n_sent]), 0)
+
+
 def _n_tokens(tokenizer, text):
     return len(tokenizer.encode(text, add_special_tokens=False))
 
@@ -148,8 +176,9 @@ def build_examples(rows, tokenizer, n, seed=SEED):
     for r in impossible:
         if len(out["idk_impossible"]) >= want["idk_impossible"]:
             break
-        own = rng.choice(pool.chunks(r["title"], r["context"]))
-        extra = pool.distractors(r["title"], r["context"], rng.randint(0, MAX_DISTRACTORS - 1))
+        own = _shorten(rng.choice(pool.chunks(r["title"], r["context"])), rng)
+        extra = [_shorten(d, rng) for d in
+                 pool.distractors(r["title"], r["context"], rng.randint(0, MAX_DISTRACTORS - 1))]
         passages = _fit([own] + extra, own, tokenizer, rng)
         if passages:
             out["idk_impossible"].append(_example(r["question"], IDK, passages, r["title"], "idk_impossible"))
@@ -164,7 +193,9 @@ def build_examples(rows, tokenizer, n, seed=SEED):
         gold = next((c for c in pool.chunks(r["title"], r["context"]) if answer in c.text), None)
         if gold is None:                       # answer cut across two chunks: skip
             continue
-        distractors = pool.distractors(r["title"], r["context"], rng.randint(1, MAX_DISTRACTORS))
+        gold = _shorten(gold, rng, answer)
+        distractors = [_shorten(d, rng) for d in
+                       pool.distractors(r["title"], r["context"], rng.randint(1, MAX_DISTRACTORS))]
 
         removed = need_removed and (not need_answer or rng.random() < P_REMOVED / (1 - P_IMPOSSIBLE))
         if removed:
@@ -190,7 +221,8 @@ def build_examples(rows, tokenizer, n, seed=SEED):
 def get_rag_data(tokenizer, n_train=N_TRAIN, n_val=N_VAL, force_rebuild=False):
     """(train_df, val_df) with columns text, source, group, n_turns, kind - same columns as
     dataset.get_prep_data, so the rows can be mixed with the chat data."""
-    tag = f"squad_{n_train}_{n_val}_{MAX_TOKENS}_{OVERLAP}_{CONTEXT_BUDGET}"
+    tag = (f"squad_{n_train}_{n_val}_{MAX_TOKENS}_{OVERLAP}_{CONTEXT_BUDGET}"
+           f"_d{MAX_DISTRACTORS}_s{round(P_SHORT * 100)}_m{round(P_MEDIUM * 100)}")
     p_tr = os.path.join(Config.PREPROC_DS, f"train_{tag}.csv")
     p_val = os.path.join(Config.PREPROC_DS, f"val_{tag}.csv")
     if os.path.exists(p_tr) and os.path.exists(p_val) and not force_rebuild:
@@ -203,6 +235,8 @@ def get_rag_data(tokenizer, n_train=N_TRAIN, n_val=N_VAL, force_rebuild=False):
     val.to_csv(p_val, index=False)
     print(f"[squad] built {tag}: train {len(train)}, val {len(val)}")
     print(train["kind"].value_counts().to_string())
+    n_pass = train["text"].str.count(r"\n\[\d+\] ")
+    print(f"passages per example: {n_pass.value_counts().sort_index().to_dict()}")
     return train, val
 
 
