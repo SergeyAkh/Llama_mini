@@ -3,7 +3,11 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModel
+from transformers.utils import logging as hf_logging
 from srs.training.help_func import get_device,get_tokenizer
+
+hf_logging.set_verbosity_error()     # hide warnings and load reports, keep real errors
+hf_logging.disable_progress_bar()    # hide the "Loading weights 100%" bar
 
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
